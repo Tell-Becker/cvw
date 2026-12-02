@@ -43,7 +43,7 @@ module controller import cvw::*;  #(parameter cvw_t P) (
   output logic        StructuralStallD,        // Structural stalls detected by controller
   output logic        LoadStallD,              // Structural stalls for load, sent to performance counters
   output logic        StoreStallD,             // load after store hazard
-  output logic [4:0]  Rs1D, Rs2D, Rs2E,        // Register sources to read in Decode or Execute stage
+  output logic [4:0]  Rs1D, Rs2D, Rs2E, Rs3D,  // Register sources to read in Decode or Execute stage
   // Execute stage control signals
   input  logic        StallE, FlushE,          // Stall, flush Execute stage
   input  logic [1:0]  FlagsE,                  // Comparison flags ({eq, lt})
@@ -67,10 +67,11 @@ module controller import cvw::*;  #(parameter cvw_t P) (
   output logic        BMUActiveE,              // Bit manipulation instruction being executed
   output logic [1:0]  CZeroE,                  // {czero.nez, czero.eqz} instructions active
   output logic        MDUActiveE,              // Mul/Div instruction being executed
+  output logic        XqmacE,                          // Xqmac8 instruction in Execute
   output logic [3:0]  CMOpM,                   // 1: cbo.inval; 2: cbo.clean; 4: cbo.flush; 8: cbo.zero
   output logic        IFUPrefetchE,            // instruction prefetch
   output logic        LSUPrefetchM,            // data prefetch
-  output logic [1:0]  ForwardAE, ForwardBE,    // Select signals for forwarding multiplexers
+  output logic [1:0]  ForwardAE, ForwardBE, ForwardCE, // Select signals for forwarding multiplexers
   // Memory stage control signals
   input  logic        StallM, FlushM,          // Stall, flush Memory stage
   output logic [1:0]  MemRWE,                  // Mem read/write: MemRWM[1] = 1 for read, MemRWM[0] = 1 for write
@@ -93,6 +94,7 @@ module controller import cvw::*;  #(parameter cvw_t P) (
 );
 
   logic [4:0] Rs1E;                      // pipelined register sources
+  logic [4:0] Rs3E;                      // Xqmac8 accumulator source
   logic [6:0] OpD;                             // Opcode in Decode stage
   logic [2:0] Funct3D;                         // Funct3 field in Decode stage
   logic [6:0] Funct7D;                         // Funct7 field in Decode stage
@@ -158,6 +160,7 @@ module controller import cvw::*;  #(parameter cvw_t P) (
   logic        MatchDE;                        // Match between a source register in Decode stage and destination register in Execute stage
   logic        FCvtIntStallD, MDUStallD, CSRRdStallD; // Stall due to conversion, load, multiply/divide, CSR read
   logic        FunctCZeroD;                    // Funct7 and Funct3 indicate czero.* (not including Op check)
+  logic        XqmacD;                         // Xqmac8 instruction in Decode
   logic        BUW64D;                         // Indicates if it is a .uw type B instruction in Decode Stage
 
   // Extract fields
@@ -166,6 +169,7 @@ module controller import cvw::*;  #(parameter cvw_t P) (
   assign Funct7D = InstrD[31:25];
   assign Rs1D    = InstrD[19:15];
   assign Rs2D    = InstrD[24:20];
+  assign Rs3D    = XqmacD ? InstrD[11:7] : 5'b0;
   assign RdD     = InstrD[11:7];
 
   // Funct 7 checking
@@ -276,6 +280,8 @@ module controller import cvw::*;  #(parameter cvw_t P) (
                       ControlsD = `CTRLW'b1_000_00_00_000_0_1_0_0_0_0_0_0_0_00_0_0; // R-type
                   else if (MFunctD)
                       ControlsD = `CTRLW'b1_000_00_00_011_0_0_0_0_0_0_0_0_1_00_0_0; // Multiply/Divide
+      7'b0001011: if ((P.XLEN == 64) & (Funct3D == 3'b000) & (Funct7D == 7'b0))
+                      ControlsD = `CTRLW'b1_000_00_00_000_0_1_0_0_0_0_0_0_0_00_0_0; // Xqmac8
       7'b0110111:     ControlsD = `CTRLW'b1_100_01_00_000_0_0_0_1_0_0_0_0_0_00_0_0; // lui
       7'b0111011: if (RWFunctD)
                       ControlsD = `CTRLW'b1_000_00_00_000_0_1_0_0_1_0_0_0_0_00_0_0; // R-type W instructions for RV64i
@@ -305,6 +311,8 @@ module controller import cvw::*;  #(parameter cvw_t P) (
           PrivilegedD, FenceXD, MDUD, AtomicD, CMOD, unused} = IllegalIEUFPUInstrD ? `CTRLW'b0 : ControlsD;
 
   assign CSRZeroSrcD = InstrD[14] ? (InstrD[19:15] == 0) : (Rs1D == 0); // Is a CSR instruction using zero as the source?
+  assign XqmacD = (P.XLEN == 64) & (OpD == 7'b0001011) &
+                  (Funct3D == 3'b000) & (Funct7D == 7'b0) & ~IllegalIEUFPUInstrD;
   assign CSRWriteD = CSRReadD & !(CSRZeroSrcD & InstrD[13]);            // Don't write if setting or clearing zeros
   assign SFenceVmaD = PrivilegedD & (InstrD[31:25] ==  7'b0001001);
   assign FenceD = SFenceVmaD | FenceXD; // possible sfence.vma or fence.i
@@ -424,7 +432,9 @@ module controller import cvw::*;  #(parameter cvw_t P) (
                            {ALUSelectE, IEURegWriteE, ResultSrcE, MemRWE, JumpE, BranchE, ALUSrcAE, ALUSrcBE, ALUResultSrcE, CSRReadE, CSRWriteE, PrivilegedE, Funct3E, Funct7E, W64E, UW64E, SubArithE, MDUE, AtomicE, InvalidateICacheE, FlushDCacheE, FenceE, CMOpE, IFUPrefetchE, LSUPrefetchE, CZeroE, InstrValidE});
   flopenrc #(5)  Rs1EReg(clk, reset, FlushE, ~StallE, Rs1D, Rs1E);
   flopenrc #(5)  Rs2EReg(clk, reset, FlushE, ~StallE, Rs2D, Rs2E);
+  flopenrc #(5)  Rs3EReg(clk, reset, FlushE, ~StallE, Rs3D, Rs3E);
   flopenrc #(5)  RdEReg(clk, reset, FlushE, ~StallE, RdD, RdE);
+  flopenrc #(1)  XqmacEReg(clk, reset, FlushE, ~StallE, XqmacD, XqmacE);
 
   // Branch Logic
   //  The comparator handles both signed and unsigned branches using BranchSignedE
@@ -461,6 +471,7 @@ module controller import cvw::*;  #(parameter cvw_t P) (
   always_comb begin
     ForwardAE = 2'b00;
     ForwardBE = 2'b00;
+    ForwardCE = 2'b00;
     if (Rs1E != 5'b0)
       if      ((Rs1E == RdM) & RegWriteM) ForwardAE = 2'b10;
       else if ((Rs1E == RdW) & RegWriteW) ForwardAE = 2'b01;
@@ -468,11 +479,16 @@ module controller import cvw::*;  #(parameter cvw_t P) (
     if (Rs2E != 5'b0)
       if      ((Rs2E == RdM) & RegWriteM) ForwardBE = 2'b10;
       else if ((Rs2E == RdW) & RegWriteW) ForwardBE = 2'b01;
+
+    if (Rs3E != 5'b0)
+      if      ((Rs3E == RdM) & RegWriteM) ForwardCE = 2'b10;
+      else if ((Rs3E == RdW) & RegWriteW) ForwardCE = 2'b01;
   end
 
   // Stall on dependent operations that finish in Mem Stage and can't bypass in time
   // Structural hazard causes stall if any of these events occur
-  assign MatchDE = ((Rs1D == RdE) | (Rs2D == RdE)) & (RdE != 5'b0); // Decode-stage instruction source depends on result from execute stage instruction
+  assign MatchDE = ((Rs1D == RdE) | (Rs2D == RdE) |
+                    (XqmacD & (RdD == RdE))) & (RdE != 5'b0); // Decode-stage instruction source depends on result from execute stage instruction
   assign LoadStallD = (MemReadE|SCE) & MatchDE;
   assign StoreStallD = MemRWD[1] & MemRWE[0];   // Store or AMO followed by load or AMO
   assign CSRRdStallD = CSRReadE & MatchDE;

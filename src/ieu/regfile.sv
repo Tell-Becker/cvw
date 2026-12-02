@@ -31,17 +31,17 @@
 module regfile #(parameter XLEN, E_SUPPORTED) (
   input  logic             clk, reset,
   input  logic             we3,                 // Write enable
-  input  logic [4:0]       a1, a2, a3,          // Source registers to read (a1, a2), destination register to write (a3)
+  input  logic [4:0]       a1, a2, a3, a4,       // Source registers and destination register
   input  logic [XLEN-1:0]  wd3,                 // Write data for port 3
-  output logic [XLEN-1:0]  rd1, rd2);           // Read data for ports 1, 2
+  output logic [XLEN-1:0]  rd1, rd2, rd3);      // Read data for ports 1, 2, 3
 
   localparam NUMREGS = E_SUPPORTED ? 16 : 32;   // only 16 registers in E mode
 
   logic [XLEN-1:0] rf[NUMREGS-1:1];
   integer i;
 
-  // Three ported register file
-  // Read two ports combinationally (a1/rd1, a2/rd2)
+  // Four ported register file
+  // Read three ports combinationally (a1/rd1, a2/rd2, a4/rd3)
   // Write third port on rising edge of clock (a3/wd3/we3)
   // Write occurs on falling edge of clock
   // Register 0 hardwired to 0
@@ -55,4 +55,5 @@ module regfile #(parameter XLEN, E_SUPPORTED) (
 
   assign rd1 = (a1 != 0) ? rf[a1] : 0;
   assign rd2 = (a2 != 0) ? rf[a2] : 0;
+  assign rd3 = (a4 != 0) ? rf[a4] : 0;
 endmodule

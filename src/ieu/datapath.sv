@@ -33,14 +33,15 @@ module datapath import cvw::*;  #(parameter cvw_t P) (
   // Decode stage signals
   input  logic [2:0]        ImmSrcD,                 // Selects type of immediate extension
   input  logic [31:0]       InstrD,                  // Instruction in Decode stage
-  input  logic [4:0]        Rs1D, Rs2D, Rs2E,             // Source registers
+  input  logic [4:0]        Rs1D, Rs2D, Rs2E, Rs3D,       // Source registers
   // Execute stage signals
   input  logic [P.XLEN-1:0] PCE,                     // PC in Execute stage
   input  logic [P.XLEN-1:0] PCLinkE,                 // PC + 4 (of instruction in Execute stage)
   input  logic [2:0]        Funct3E,                 // Funct3 field of instruction in Execute stage
   input  logic [6:0]        Funct7E,                 // Funct7 field of instruction in Execute stage
   input  logic              StallE, FlushE,          // Stall, flush Execute stage
-  input  logic [1:0]        ForwardAE, ForwardBE,    // Forward ALU operands from later stages
+  input  logic [1:0]        ForwardAE, ForwardBE, ForwardCE, // Forward ALU operands from later stages
+  input  logic              XqmacE,                  // Xqmac8 instruction in Execute
   input  logic              W64E,UW64E,              // W64/.uw-type instruction
   input  logic              SubArithE,               // Subtraction or arithmetic shift
   input  logic              ALUSrcAE, ALUSrcBE,      // ALU operands
@@ -78,13 +79,15 @@ module datapath import cvw::*;  #(parameter cvw_t P) (
 
   // Fetch stage signals
   // Decode stage signals
-  logic [P.XLEN-1:0] R1D, R2D;                       // Read data from Rs1 (RD1), Rs2 (RD2)
+  logic [P.XLEN-1:0] R1D, R2D, R3D;                  // Read data from Rs1, Rs2, and Xqmac8 accumulator
   logic [P.XLEN-1:0] ImmExtD;                        // Extended immediate in Decode stage
   // Execute stage signals
-  logic [P.XLEN-1:0] R1E, R2E;                       // Source operands read from register file
+  logic [P.XLEN-1:0] R1E, R2E, R3E;                  // Source operands read from register file
   logic [P.XLEN-1:0] ImmExtE;                        // Extended immediate in Execute stage
   logic [P.XLEN-1:0] SrcAE, SrcBE;                   // ALU operands
-  logic [P.XLEN-1:0] ALUResultE, AltResultE, IEUResultE; // ALU result, Alternative result (ImmExtE or PC+4), result of execution stage
+  logic [P.XLEN-1:0] ALUResultE, ALUBaseResultE, XqmacResultE, ForwardedSrcCE;
+  logic [P.XLEN-1:0] AltResultE, IEUResultE;          // Alternative result and result of execution stage
+  logic signed [18:0] XqmacDotE;
   logic [P.XLEN-1:0] IEUAdrRawE;                     // ALU sum before clearing bit 0 of a jump target
   // Memory stage signals
   logic [P.XLEN-1:0] IEUResultM;                     // Result from execution stage
@@ -97,20 +100,41 @@ module datapath import cvw::*;  #(parameter cvw_t P) (
   logic [P.XLEN-1:0] MulDivResultW;                  // Multiply always comes from MDU.  Divide could come from MDU or FPU (when using fdivsqrt for integer division)
 
   // Decode stage
-  regfile #(P.XLEN, P.E_SUPPORTED) regf(clk, reset, RegWriteW, Rs1D, Rs2D, RdW, ResultW, R1D, R2D);
+  regfile #(P.XLEN, P.E_SUPPORTED) regf(
+    .clk, .reset, .we3(RegWriteW), .a1(Rs1D), .a2(Rs2D), .a3(RdW),
+    .a4(Rs3D), .wd3(ResultW), .rd1(R1D), .rd2(R2D), .rd3(R3D));
   extend #(P)        ext(.InstrD(InstrD[31:7]), .ImmSrcD, .ImmExtD);
 
   // Execute stage pipeline register and logic
   flopenrc #(P.XLEN) RD1EReg(clk, reset, FlushE, ~StallE, R1D, R1E);
   flopenrc #(P.XLEN) RD2EReg(clk, reset, FlushE, ~StallE, R2D, R2E);
+  flopenrc #(P.XLEN) RD3EReg(clk, reset, FlushE, ~StallE, R3D, R3E);
   flopenrc #(P.XLEN) ImmExtEReg(clk, reset, FlushE, ~StallE, ImmExtD, ImmExtE);
 
   mux3  #(P.XLEN)  faemux(R1E, ResultW, IFResultM, ForwardAE, ForwardedSrcAE);
   mux3  #(P.XLEN)  fbemux(R2E, ResultW, IFResultM, ForwardBE, ForwardedSrcBE);
+  mux3  #(P.XLEN)  facemux(R3E, ResultW, IFResultM, ForwardCE, ForwardedSrcCE);
   comparator #(P.XLEN) comp(ForwardedSrcAE, ForwardedSrcBE, BranchSignedE, FlagsE);
   mux2  #(P.XLEN)  srcamux(ForwardedSrcAE, PCE, ALUSrcAE, SrcAE);
   mux2  #(P.XLEN)  srcbmux(ForwardedSrcBE, ImmExtE, ALUSrcBE, SrcBE);
-  alu   #(P)       alu(SrcAE, SrcBE, W64E, UW64E, SubArithE, ALUSelectE, BSelectE, ZBBSelectE, Funct3E, Funct7E, Rs2E, BALUControlE, BMUActiveE, CZeroE, ALUResultE, IEUAdrRawE);
+  alu   #(P)       alu(SrcAE, SrcBE, W64E, UW64E, SubArithE, ALUSelectE, BSelectE, ZBBSelectE, Funct3E, Funct7E, Rs2E, BALUControlE, BMUActiveE, CZeroE, ALUBaseResultE, IEUAdrRawE);
+
+  function automatic logic signed [18:0] xqmac8_dot(input logic [63:0] left, right);
+    logic signed [15:0] laneLeft, laneRight;
+    integer lane;
+    begin
+      xqmac8_dot = '0;
+      for (lane = 0; lane < 8; lane = lane + 1) begin
+        laneLeft = {{8{left[lane*8+7]}}, left[lane*8 +: 8]};
+        laneRight = {{8{right[lane*8+7]}}, right[lane*8 +: 8]};
+        xqmac8_dot = xqmac8_dot + laneLeft * laneRight;
+      end
+    end
+  endfunction
+
+  assign XqmacDotE = xqmac8_dot(ForwardedSrcAE, ForwardedSrcBE);
+  assign XqmacResultE = ForwardedSrcCE + {{(P.XLEN-19){XqmacDotE[18]}}, XqmacDotE};
+  assign ALUResultE = XqmacE ? XqmacResultE : ALUBaseResultE;
   // jalr sets the least significant bit of the target address to zero.  jal and branch targets are
   // always even, so masking on JumpE alone is sufficient and leaves load/store addresses untouched.
   assign IEUAdrE = {IEUAdrRawE[P.XLEN-1:1], IEUAdrRawE[0] & ~JumpE};
