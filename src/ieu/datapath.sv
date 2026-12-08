@@ -42,6 +42,7 @@ module datapath import cvw::*;  #(parameter cvw_t P) (
   input  logic              StallE, FlushE,          // Stall, flush Execute stage
   input  logic [1:0]        ForwardAE, ForwardBE, ForwardCE, // Forward ALU operands from later stages
   input  logic              XqmacE,                  // Xqmac8 instruction in Execute
+  input  logic              XrequantE,               // Xrequant8 instruction in Execute
   input  logic              W64E,UW64E,              // W64/.uw-type instruction
   input  logic              SubArithE,               // Subtraction or arithmetic shift
   input  logic              ALUSrcAE, ALUSrcBE,      // ALU operands
@@ -85,9 +86,11 @@ module datapath import cvw::*;  #(parameter cvw_t P) (
   logic [P.XLEN-1:0] R1E, R2E, R3E;                  // Source operands read from register file
   logic [P.XLEN-1:0] ImmExtE;                        // Extended immediate in Execute stage
   logic [P.XLEN-1:0] SrcAE, SrcBE;                   // ALU operands
-  logic [P.XLEN-1:0] ALUResultE, ALUBaseResultE, XqmacResultE, ForwardedSrcCE;
+  logic [P.XLEN-1:0] ALUResultE, ALUBaseResultE, XqmacResultE, XrequantResultE;
+  logic [P.XLEN-1:0] ForwardedSrcCE;
   logic [P.XLEN-1:0] AltResultE, IEUResultE;          // Alternative result and result of execution stage
   logic signed [18:0] XqmacDotE;
+  logic signed [7:0] XrequantByteE;
   logic [P.XLEN-1:0] IEUAdrRawE;                     // ALU sum before clearing bit 0 of a jump target
   // Memory stage signals
   logic [P.XLEN-1:0] IEUResultM;                     // Result from execution stage
@@ -134,7 +137,50 @@ module datapath import cvw::*;  #(parameter cvw_t P) (
 
   assign XqmacDotE = xqmac8_dot(ForwardedSrcAE, ForwardedSrcBE);
   assign XqmacResultE = ForwardedSrcCE + {{(P.XLEN-19){XqmacDotE[18]}}, XqmacDotE};
-  assign ALUResultE = XqmacE ? XqmacResultE : ALUBaseResultE;
+
+  function automatic logic signed [7:0] xrequant8(
+    input logic [63:0] accumulator_bits,
+    input logic [63:0] parameter_bits
+  );
+    logic signed [63:0] accumulator, multiplier, product;
+    logic signed [63:0] rounded, adjusted;
+    logic [63:0] magnitude, rounded_magnitude;
+    logic [4:0] shift_amount;
+    logic signed [7:0] zero_point;
+    begin
+      accumulator = {{32{accumulator_bits[31]}}, accumulator_bits[31:0]};
+      multiplier = {{32{parameter_bits[31]}}, parameter_bits[31:0]};
+      shift_amount = parameter_bits[36:32];
+      zero_point = parameter_bits[44:37];
+      product = accumulator * multiplier;
+
+      if (shift_amount == 0) begin
+        rounded = product;
+      end else begin
+        magnitude = product[63] ? (~product + 64'd1) : product;
+        rounded_magnitude =
+            (magnitude + (64'd1 << (shift_amount - 1'b1))) >> shift_amount;
+        rounded = product[63] ? -$signed(rounded_magnitude)
+                              : $signed(rounded_magnitude);
+      end
+
+      adjusted = rounded + {{56{zero_point[7]}}, zero_point};
+      if (adjusted > 64'sd127)
+        xrequant8 = 8'sd127;
+      else if (adjusted < -64'sd128)
+        xrequant8 = -8'sd128;
+      else
+        xrequant8 = adjusted[7:0];
+    end
+  endfunction
+
+  assign XrequantByteE = xrequant8(
+      {{(64-P.XLEN){1'b0}}, ForwardedSrcAE},
+      {{(64-P.XLEN){1'b0}}, ForwardedSrcBE});
+  assign XrequantResultE =
+      {{(P.XLEN-8){XrequantByteE[7]}}, XrequantByteE};
+  assign ALUResultE = XqmacE ? XqmacResultE :
+                      XrequantE ? XrequantResultE : ALUBaseResultE;
   // jalr sets the least significant bit of the target address to zero.  jal and branch targets are
   // always even, so masking on JumpE alone is sufficient and leaves load/store addresses untouched.
   assign IEUAdrE = {IEUAdrRawE[P.XLEN-1:1], IEUAdrRawE[0] & ~JumpE};

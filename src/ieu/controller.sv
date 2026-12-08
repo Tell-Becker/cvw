@@ -68,6 +68,7 @@ module controller import cvw::*;  #(parameter cvw_t P) (
   output logic [1:0]  CZeroE,                  // {czero.nez, czero.eqz} instructions active
   output logic        MDUActiveE,              // Mul/Div instruction being executed
   output logic        XqmacE,                          // Xqmac8 instruction in Execute
+  output logic        XrequantE,               // Xrequant8 instruction in Execute
   output logic [3:0]  CMOpM,                   // 1: cbo.inval; 2: cbo.clean; 4: cbo.flush; 8: cbo.zero
   output logic        IFUPrefetchE,            // instruction prefetch
   output logic        LSUPrefetchM,            // data prefetch
@@ -161,6 +162,7 @@ module controller import cvw::*;  #(parameter cvw_t P) (
   logic        FCvtIntStallD, MDUStallD, CSRRdStallD; // Stall due to conversion, load, multiply/divide, CSR read
   logic        FunctCZeroD;                    // Funct7 and Funct3 indicate czero.* (not including Op check)
   logic        XqmacD;                         // Xqmac8 instruction in Decode
+  logic        XrequantD;                      // Xrequant8 instruction in Decode
   logic        BUW64D;                         // Indicates if it is a .uw type B instruction in Decode Stage
 
   // Extract fields
@@ -282,6 +284,8 @@ module controller import cvw::*;  #(parameter cvw_t P) (
                       ControlsD = `CTRLW'b1_000_00_00_011_0_0_0_0_0_0_0_0_1_00_0_0; // Multiply/Divide
       7'b0001011: if ((P.XLEN == 64) & (Funct3D == 3'b000) & (Funct7D == 7'b0))
                       ControlsD = `CTRLW'b1_000_00_00_000_0_1_0_0_0_0_0_0_0_00_0_0; // Xqmac8
+                  else if ((P.XLEN == 64) & (Funct3D == 3'b000) & (Funct7D == 7'b1))
+                      ControlsD = `CTRLW'b1_000_00_00_000_0_1_0_0_0_0_0_0_0_00_0_0; // Xrequant8
       7'b0110111:     ControlsD = `CTRLW'b1_100_01_00_000_0_0_0_1_0_0_0_0_0_00_0_0; // lui
       7'b0111011: if (RWFunctD)
                       ControlsD = `CTRLW'b1_000_00_00_000_0_1_0_0_1_0_0_0_0_00_0_0; // R-type W instructions for RV64i
@@ -313,6 +317,8 @@ module controller import cvw::*;  #(parameter cvw_t P) (
   assign CSRZeroSrcD = InstrD[14] ? (InstrD[19:15] == 0) : (Rs1D == 0); // Is a CSR instruction using zero as the source?
   assign XqmacD = (P.XLEN == 64) & (OpD == 7'b0001011) &
                   (Funct3D == 3'b000) & (Funct7D == 7'b0) & ~IllegalIEUFPUInstrD;
+  assign XrequantD = (P.XLEN == 64) & (OpD == 7'b0001011) &
+                     (Funct3D == 3'b000) & (Funct7D == 7'b1) & ~IllegalIEUFPUInstrD;
   assign CSRWriteD = CSRReadD & !(CSRZeroSrcD & InstrD[13]);            // Don't write if setting or clearing zeros
   assign SFenceVmaD = PrivilegedD & (InstrD[31:25] ==  7'b0001001);
   assign FenceD = SFenceVmaD | FenceXD; // possible sfence.vma or fence.i
@@ -435,6 +441,7 @@ module controller import cvw::*;  #(parameter cvw_t P) (
   flopenrc #(5)  Rs3EReg(clk, reset, FlushE, ~StallE, Rs3D, Rs3E);
   flopenrc #(5)  RdEReg(clk, reset, FlushE, ~StallE, RdD, RdE);
   flopenrc #(1)  XqmacEReg(clk, reset, FlushE, ~StallE, XqmacD, XqmacE);
+  flopenrc #(1)  XrequantEReg(clk, reset, FlushE, ~StallE, XrequantD, XrequantE);
 
   // Branch Logic
   //  The comparator handles both signed and unsigned branches using BranchSignedE
